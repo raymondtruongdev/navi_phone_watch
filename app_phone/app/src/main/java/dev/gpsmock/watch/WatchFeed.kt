@@ -17,10 +17,11 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /** A road near the traveller, as drawn on the watch. [tier] 0 is a small street, 2 a main road. */
-class RoadLine(val tier: Int, val points: List<GeoPoint>)
+class RoadLine(val tier: Int, val points: List<GeoPoint>, val name: String = "")
 
 /** A park or a stretch of water, as the outline of a filled shape. */
 class Area(val kind: Int, val ring: List<GeoPoint>) {
@@ -59,8 +60,17 @@ object WatchFeed {
     private var routeKey: List<GeoPoint>? = null
     private var roads: List<RoadLine> = emptyList()
     private var areas: List<Area> = emptyList()
+    private var labels: List<RoadLine> = emptyList()
     private var lastRoadAsk = 0L
     private var lastSource: Source? = null
+    /** True once the phone's map has been published for browsing, with or without a route. */
+    private var browse = false
+    private var device: GeoPoint? = null
+    /** The course from the last few metres moved, and when; the compass is used when standing still. */
+    private var course: Float? = null
+    private var courseAt = 0L
+    private var coursePoint: GeoPoint? = null
+    private var compass: Float? = null
 
     private fun source(): Source? {
         val nav = Nav.state.value
@@ -97,10 +107,47 @@ object WatchFeed {
 
     /** Called by the map when it has a fresh look at the roads around [around]. */
     @Synchronized
-    fun publishRoads(around: GeoPoint, lines: List<RoadLine>, shapes: List<Area>) {
+    fun publishRoads(around: GeoPoint, lines: List<RoadLine>, shapes: List<Area>, named: List<RoadLine>) {
         anchor = around
         roads = lines
         areas = shapes
+        labels = named
+        mapId++
+    }
+
+    /** The phone's own position, shown on the watch when browsing. */
+    @Synchronized
+    fun setDevice(position: GeoPoint?, bearing: Float?) {
+        device = position
+        if (position == null) return
+        val before = coursePoint
+        if (before == null) coursePoint = position
+        else if (Geo.distance(before, position) >= COURSE_METRES) {
+            // Moving: the way the last few metres went is the way the phone is heading.
+            course = (bearing ?: Geo.bearing(before, position).toFloat())
+            courseAt = System.currentTimeMillis()
+            coursePoint = position
+        }
+    }
+
+    @Synchronized
+    fun setCompass(degrees: Float) {
+        compass = degrees
+    }
+
+    /** Where the phone is heading: its course while moving, otherwise where it points; null if unknown. */
+    private fun heading(): Float? =
+        if (course != null && System.currentTimeMillis() - courseAt < COURSE_FRESH_MS) course else compass ?: course
+
+    /** The map the phone is looking at, for the watch to browse while nothing is being navigated. */
+    @Synchronized
+    fun publishBrowse(around: GeoPoint, lines: List<RoadLine>, shapes: List<Area>, named: List<RoadLine>) {
+        if (source() != null) return
+        anchor = around
+        roads = lines
+        areas = shapes
+        labels = named
+        browse = true
         mapId++
     }
 
@@ -119,7 +166,17 @@ object WatchFeed {
     fun stateJson(): String {
         val s = source()
         lastSource = s
-        if (s == null) return JSONObject().put("v", 1).put("st", "idle").toString()
+        val at0 = anchor
+        if (s == null) {
+            if (!browse || at0 == null) return JSONObject().put("v", 1).put("st", "idle").toString()
+            val json = JSONObject().put("v", 1).put("st", "browse").put("mid", mapId).put("sim", false)
+            device?.let {
+                val (x, y) = local(at0, it)
+                json.put("x", round1(x)).put("y", round1(y)).put("lat", it.lat).put("lon", it.lon)
+                heading()?.let { b -> json.put("b", b.roundToInt() % 360) }
+            }
+            return json.toString()
+        }
 
         // A new route, or a long way from where the roads were taken: start a new map around here.
         val a = anchor
@@ -127,6 +184,7 @@ object WatchFeed {
             if (routeKey !== s.path) {
                 roads = emptyList()
                 areas = emptyList()
+                labels = emptyList()
             }
             anchor = s.position
             routeKey = s.path
@@ -144,6 +202,8 @@ object WatchFeed {
             .put("st", s.status)
             .put("mid", mapId)
             .put("x", round1(x)).put("y", round1(y))
+            // Where the phone is exactly, so that the watch can place it on whichever map it holds.
+            .put("lat", s.position.lat).put("lon", s.position.lon)
             .put("b", s.bearing.roundToInt())
             .put("spd", s.speedKmh.roundToInt())
             .put("rem", left.roundToInt())
@@ -167,7 +227,7 @@ object WatchFeed {
         val json = JSONObject().put("v", 1).put("mid", mapId)
         val a = anchor
         val s = lastSource
-        if (a == null || s == null) return json.put("roads", JSONArray()).put("route", JSONArray()).put("areas", JSONArray()).toString()
+        if (a == null) return json.put("roads", JSONArray()).put("route", JSONArray()).put("areas", JSONArray()).toString()
 
 
         json.put("lat", a.lat).put("lon", a.lon)
@@ -179,7 +239,7 @@ object WatchFeed {
             run = JSONArray()
             last = null
         }
-        for (p in s.path) {
+        for (p in s?.path.orEmpty()) {
             val (x, y) = local(a, p)
             if (abs(x) > RADIUS || abs(y) > RADIUS) { flush(); continue }
             val l = last
@@ -200,6 +260,25 @@ object WatchFeed {
             }
             if (n >= 2) out.put(run2)
         }
+        // The named roads, nearest the middle of the map first, as lines with their tier: tier, name, x, y,
+        // x, y... The watch finds the part of each that is on screen at the zoom it is at and puts the name
+        // there, so that zooming in shows the names of the streets close by.
+        val names = JSONArray()
+        var namedPoints = 0
+        val seenNames = HashSet<String>()
+        for (road in labels.sortedBy { Geo.distanceToLine(a, it.points) }) {
+            if (road.name.isEmpty() || road.points.size < 2) continue
+            if (namedPoints + road.points.size > MAX_NAMED_POINTS) continue
+            if (!seenNames.add("${road.name} ${road.points.first()} ${road.points.size}")) continue
+            val run = JSONArray().put(road.tier).put(road.name)
+            for (p in road.points) {
+                val (x, y) = local(a, p)
+                run.put(x.roundToInt()).put(y.roundToInt())
+            }
+            names.put(run)
+            namedPoints += road.points.size
+        }
+
         val shapes = JSONArray()
         for (area in areas) {
             val ring = JSONArray().put(area.kind)
@@ -210,7 +289,7 @@ object WatchFeed {
             }
             shapes.put(ring)
         }
-        return json.put("route", route).put("roads", out).put("areas", shapes).toString()
+        return json.put("route", route).put("roads", out).put("areas", shapes).put("names", names).toString()
     }
 
     /** Metres east and north of [from]. */
@@ -239,6 +318,9 @@ object WatchFeed {
     /** Roads and route further than this from the anchor are left out. */
     const val RADIUS = 600.0
     private const val CLAMP = 1500.0
+    private const val COURSE_METRES = 4.0
+    private const val COURSE_FRESH_MS = 8_000L
+    private const val MAX_NAMED_POINTS = 700
     private const val ROUTE_SPACING = 8.0
     private const val THEN_METRES = 300.0
     private const val ROAD_RETRY_MS = 3_000L

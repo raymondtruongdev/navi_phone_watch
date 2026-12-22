@@ -31,15 +31,15 @@ export class MapView {
     this.h = h
     this.cx = cx
     this.cy = cy
-    this.map = { roads: [], route: [], areas: [] }
+    this.map = { roads: [], route: [], areas: [], names: [] }
   }
 
   setMap(map) {
-    this.map = { roads: map.roads || [], route: map.route || [], areas: map.areas || [] }
+    this.map = { roads: map.roads || [], route: map.route || [], areas: map.areas || [], names: map.names || [] }
   }
 
   /** @param {{x:number,y:number}} pos metres from the anchor @param {number} heading degrees from north */
-  draw(pos, heading, scale) {
+  draw(pos, heading, scale, me) {
     const { canvas, w, h, cx, cy } = this
     const sin = Math.sin(heading * DEG)
     const cos = Math.cos(heading * DEG)
@@ -106,6 +106,35 @@ export class MapView {
     this.map.route.forEach((run) => line(run, COLORS.routeEdge, 20, true))
     this.map.route.forEach((run) => line(run, COLORS.route, 14, true))
 
+    this.drawNames(project, scale)
+
+    if (me) {
+      // Browsing: the phone's own position wherever it falls on the map, if it is on screen.
+      const [mx, my] = project(me.x, me.y)
+      if (visible(mx, my)) {
+        canvas.drawCircle({ center_x: Math.round(mx), center_y: Math.round(my), radius: 16, color: 0xffffff })
+        canvas.drawCircle({ center_x: Math.round(mx), center_y: Math.round(my), radius: 11, color: COLORS.me })
+        if (me.heading != null) {
+          // An arrow round the dot showing which way the phone is heading, turned with the map.
+          const a = ((me.heading - heading) * Math.PI) / 180
+          const at = (len, side) => ({
+            x: Math.round(mx + Math.sin(a) * len + Math.cos(a) * side),
+            y: Math.round(my - Math.cos(a) * len + Math.sin(a) * side)
+          })
+          canvas.drawPoly({ data_array: [at(34, 0), at(15, 14), at(15, -14)], color: 0xffffff })
+          canvas.drawPoly({ data_array: [at(29, 0), at(16, 9), at(16, -9)], color: COLORS.me })
+          canvas.drawCircle({ center_x: Math.round(mx), center_y: Math.round(my), radius: 11, color: COLORS.me })
+        }
+      } else {
+        // Off screen: a small dot on the rim, in the direction of the phone's position.
+        const angle = Math.atan2(my - h / 2, mx - w / 2)
+        const rx = Math.round(w / 2 + Math.cos(angle) * (w / 2 - 12))
+        const ry = Math.round(h / 2 + Math.sin(angle) * (h / 2 - 12))
+        canvas.drawCircle({ center_x: rx, center_y: ry, radius: 11, color: 0xffffff })
+        canvas.drawCircle({ center_x: rx, center_y: ry, radius: 7, color: COLORS.me })
+      }
+      return
+    }
     // The traveller: a dot with a point showing the heading, which is always up.
     canvas.drawCircle({ center_x: cx, center_y: cy, radius: 20, color: 0xffffff })
     canvas.drawCircle({ center_x: cx, center_y: cy, radius: 15, color: COLORS.me })
@@ -188,5 +217,154 @@ function arrowHead(canvas, u, lw, color, x, y, angle) {
       radius: lw / 2,
       color
     })
+  }
+}
+
+/** The part of the segment a-b inside the rectangle, or null (Liang-Barsky). */
+function clipSegment(ax, ay, bx, by, x0, y0, x1, y1) {
+  const dx = bx - ax
+  const dy = by - ay
+  let t0 = 0
+  let t1 = 1
+  const p = [-dx, dx, -dy, dy]
+  const q = [ax - x0, x1 - ax, ay - y0, y1 - ay]
+  for (let i = 0; i < 4; i++) {
+    if (p[i] === 0) {
+      if (q[i] < 0) return null
+    } else {
+      const t = q[i] / p[i]
+      if (p[i] < 0) {
+        if (t > t1) return null
+        if (t > t0) t0 = t
+      } else {
+        if (t < t0) return null
+        if (t < t1) t1 = t
+      }
+    }
+  }
+  return [ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy]
+}
+
+/**
+ * Street names, put on the part of each road that is on screen, so the ones shown follow the zoom: close
+ * in, the streets nearby with their names; far out, only the main roads. The text is horizontal, as Zepp
+ * cannot turn it. [this.avoid] are rectangles to keep clear.
+ */
+MapView.prototype.drawNames = function (project, scale) {
+  const { canvas, w, h } = this
+  const size = 20
+  const minTier = scale < 0.45 ? 2 : scale < 0.9 ? 1 : 0
+  const limit = scale < 0.45 ? 5 : scale < 0.9 ? 7 : 10
+  const edge = { x0: 25, y0: 45, x1: w - 25, y1: h - 45 }
+  const found = []
+  for (let k = 0; k < this.map.names.length; k++) {
+    const line = this.map.names[k]
+    const tier = line[0]
+    if (tier < minTier) continue
+    const name = line[1]
+    const tw = name.length * size * 0.55
+    // The longest unbroken stretch of the road that is inside the screen.
+    let best = null
+    let run = null
+    let [px, py] = project(line[2], line[3])
+    for (let i = 4; i + 1 < line.length; i += 2) {
+      const [x, y] = project(line[i], line[i + 1])
+      const seg = clipSegment(px, py, x, y, edge.x0, edge.y0, edge.x1, edge.y1)
+      px = x
+      py = y
+      if (!seg) {
+        run = null
+        continue
+      }
+      const len = Math.hypot(seg[2] - seg[0], seg[3] - seg[1])
+      if (run && Math.hypot(run.ex - seg[0], run.ey - seg[1]) < 1) {
+        run.segs.push({ seg, len })
+        run.len += len
+      } else {
+        run = { segs: [{ seg, len }], len: len, ex: 0, ey: 0 }
+      }
+      run.ex = seg[2]
+      run.ey = seg[3]
+      if (!best || run.len > best.len) best = run
+    }
+    // It has to be long enough to carry the name, or the text spills over the road's ends.
+    if (!best || best.len < tw * 0.7) continue
+    let half = best.len / 2
+    let x = 0
+    let y = 0
+    for (const s of best.segs) {
+      if (half <= s.len) {
+        const t = s.len === 0 ? 0 : half / s.len
+        x = s.seg[0] + (s.seg[2] - s.seg[0]) * t
+        y = s.seg[1] + (s.seg[3] - s.seg[1]) * t
+        break
+      }
+      half -= s.len
+    }
+    found.push({ name, tier, len: best.len, x, y, tw })
+  }
+  // Main roads first, then the longest stretches.
+  found.sort((p, q) => q.tier - p.tier || q.len - p.len)
+  const boxes = (this.avoid || []).map((r) => ({ x1: r.x, y1: r.y, x2: r.x + (r.w || r.n), y2: r.y + (r.h || r.n) }))
+  const placed = []
+  let shown = 0
+  for (let i = 0; i < found.length && shown < limit; i++) {
+    const f = found[i]
+    const box = { x1: f.x - f.tw / 2, y1: f.y - size / 2, x2: f.x + f.tw / 2, y2: f.y + size / 2 }
+    if (box.x1 < edge.x0 || box.x2 > edge.x1 || box.y1 < edge.y0 || box.y2 > edge.y1) continue
+    if (boxes.some((b) => box.x1 < b.x2 && box.x2 > b.x1 && box.y1 < b.y2 && box.y2 > b.y1)) continue
+    // The same street twice only when far apart, or it reads as clutter.
+    if (placed.some((q) => q.name === f.name && Math.hypot(q.x - f.x, q.y - f.y) < 260)) continue
+    placed.push({ name: f.name, x: f.x, y: f.y })
+    boxes.push(box)
+    shown++
+    const tx = Math.round(box.x1)
+    const ty = Math.round(box.y1)
+    // A white outline, so the name can be read over any road or park.
+    for (const [dx, dy] of [[-2, 0], [2, 0], [0, -2], [0, 2]]) {
+      canvas.drawText({ x: tx + dx, y: ty + dy, text: f.name, text_size: size, color: 0xffffff })
+    }
+    canvas.drawText({ x: tx, y: ty, text: f.name, text_size: size, color: 0x3c4043 })
+  }
+}
+
+/**
+ * Round map buttons are drawn on the map canvas itself, as Zepp allows only three canvases. Each is a
+ * white icon on a dark disc whose top left corner is ([ox], [oy]) and whose side is [n] pixels.
+ */
+export function drawButton(canvas, ox, oy, n, name, rot) {
+  const c = n / 2
+  const k = n / 54
+  const cx = ox + c
+  const cy = oy + c
+  canvas.drawCircle({ center_x: Math.round(cx), center_y: Math.round(cy), radius: Math.round(c), color: 0x2b3440 })
+  canvas.setPaint({ color: 0xffffff, line_width: Math.max(3, Math.round(4 * k)) })
+  const line = (x1, y1, x2, y2) =>
+    canvas.drawLine({ x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), color: 0xffffff })
+  const dot = (r, color) =>
+    canvas.drawCircle({ center_x: Math.round(cx), center_y: Math.round(cy), radius: Math.round(r), color })
+  if (name === 'plus' || name === 'minus') {
+    line(cx - 11 * k, cy, cx + 11 * k, cy)
+    if (name === 'plus') line(cx, cy - 11 * k, cx, cy + 11 * k)
+  } else if (name === 'locate') {
+    // A target: a ring with a dot, and four short ticks.
+    dot(11 * k, 0xffffff)
+    dot(7 * k, 0x2b3440)
+    dot(4 * k, 0xffffff)
+    line(cx, cy - 19 * k, cx, cy - 13 * k)
+    line(cx, cy + 13 * k, cx, cy + 19 * k)
+    line(cx - 19 * k, cy, cx - 13 * k, cy)
+    line(cx + 13 * k, cy, cx + 19 * k, cy)
+  } else if (name === 'compass') {
+    // A needle: the red half points to north, wherever the map has been turned to.
+    const a = (-rot * Math.PI) / 180
+    const pt = (len, side) => ({
+      x: Math.round(cx + Math.sin(a) * len + Math.cos(a) * side),
+      y: Math.round(cy - Math.cos(a) * len + Math.sin(a) * side)
+    })
+    const L = n * 0.34
+    const B = n * 0.13
+    canvas.drawPoly({ data_array: [pt(L, 0), pt(0, B), pt(0, -B)], color: 0xff5a4f })
+    canvas.drawPoly({ data_array: [pt(-L, 0), pt(0, B), pt(0, -B)], color: 0xffffff })
   }
 }

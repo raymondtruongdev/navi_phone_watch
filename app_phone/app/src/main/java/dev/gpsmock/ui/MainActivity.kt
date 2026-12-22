@@ -36,6 +36,7 @@ import dev.gpsmock.sim.MockLocationProvider
 import dev.gpsmock.sim.MockLocationService
 import dev.gpsmock.sim.Sim
 import dev.gpsmock.sim.Status
+import dev.gpsmock.watch.HeadingSensor
 import dev.gpsmock.watch.WatchServer
 
 class MainActivity : ComponentActivity() {
@@ -245,10 +246,12 @@ class MainActivity : ComponentActivity() {
         refreshSetup()
         map.view.onResume()
         device.start()
+        HeadingSensor.start(this)
     }
 
     override fun onPause() {
         device.stop()
+        HeadingSensor.stop()
         map.saveCamera()
         map.view.onPause()
         super.onPause()

@@ -63,6 +63,7 @@ import org.maplibre.android.style.layers.PropertyFactory.textIgnorePlacement
 import org.maplibre.android.style.layers.PropertyFactory.textSize
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.VectorSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
@@ -70,6 +71,7 @@ import org.maplibre.geojson.MultiLineString
 import org.maplibre.geojson.MultiPolygon
 import org.maplibre.geojson.Polygon
 import org.maplibre.geojson.Point
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
@@ -184,7 +186,10 @@ class RouteMap(context: Context) {
             map.uiSettings.isRotateGesturesEnabled = true
             map.uiSettings.isTiltGesturesEnabled = true
             map.addOnCameraMoveListener { updateCompass() }
-            map.addOnCameraIdleListener { updateCompass() }
+            map.addOnCameraIdleListener {
+                updateCompass()
+                publishForBrowsing()
+            }
             map.addOnMoveListener(object : MapLibreMap.OnMoveListener {
                 override fun onMoveBegin(detector: MoveGestureDetector) {
                     if (!navigating) return
@@ -242,6 +247,8 @@ class RouteMap(context: Context) {
         this.position = position
         this.bearing = bearing
         this.simulated = simulated
+        // While faking the location this is where the phone claims to be, which is what the watch shows.
+        if (position != null) WatchFeed.setDevice(position, bearing)
         glide?.cancel()
         if (navigating && position != null) {
             queryStreet(position)
@@ -371,11 +378,44 @@ class RouteMap(context: Context) {
      * when the watch needs a fresh set, as the queries walk every feature in view.
      */
     private fun queryRoadsForWatch(point: GeoPoint) {
-        val map = map ?: return
         if (!WatchFeed.wantsRoads(point, SystemClock.uptimeMillis())) return
-        val whole = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())
+        val (roads, areas, labels) = collectForWatch(point) ?: return
+        if (roads.isNotEmpty() || areas.isNotEmpty()) WatchFeed.publishRoads(point, roads, areas, labels)
+    }
 
-        fun lines(layer: String, spacing: Double): List<List<GeoPoint>> = map.queryRenderedFeatures(whole, layer).flatMap { feature ->
+    /** With no navigation, the watch shows the area the phone's map is looking at, to browse. */
+    private fun publishForBrowsing() {
+        val map = map ?: return
+        if (navigating || map.cameraPosition.zoom < BROWSE_MIN_ZOOM) return
+        val target = map.cameraPosition.target ?: return
+        val centre = GeoPoint(target.latitude, target.longitude)
+        val (roads, areas, labels) = collectForWatch(centre) ?: return
+        if (roads.isNotEmpty() || areas.isNotEmpty()) WatchFeed.publishBrowse(centre, roads, areas, labels)
+    }
+
+    /**
+     * Roads, parks, water and street names within the watch's range of [centre]. They are read from the
+     * tiles the map has loaded, not from what is on screen, so the watch gets a wider area than the phone
+     * shows and can be moved around without running out of map.
+     */
+    private fun collectForWatch(centre: GeoPoint): Triple<List<RoadLine>, List<Area>, List<RoadLine>>? {
+        val source = map?.style?.getSourceAs<VectorSource>("names") ?: return null
+        // The box round the centre, in degrees, that the watch can show.
+        val dLat = Math.toDegrees(WatchFeed.RADIUS / 6_371_000.0)
+        val dLon = dLat / cos(Math.toRadians(centre.lat))
+        fun overlaps(points: List<GeoPoint>) =
+            points.maxOf { it.lat } >= centre.lat - dLat && points.minOf { it.lat } <= centre.lat + dLat &&
+                points.maxOf { it.lon } >= centre.lon - dLon && points.minOf { it.lon } <= centre.lon + dLon
+
+        fun features(layer: String): List<Feature> = try {
+            source.querySourceFeatures(arrayOf(layer), null)
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+        fun lines(layer: String): List<Triple<String, String, List<GeoPoint>>> = features(layer).flatMap { feature ->
+            val name = feature.getStringProperty("name").orEmpty()
+            val kind = feature.getStringProperty("class").orEmpty()
             val parts = when (val geometry = feature.geometry()) {
                 is LineString -> listOf(geometry)
                 is MultiLineString -> geometry.lineStrings()
@@ -386,19 +426,23 @@ class RouteMap(context: Context) {
                 for (c in line.coordinates()) {
                     val p = GeoPoint(c.latitude(), c.longitude())
                     // Points a few metres apart add nothing to a watch screen.
-                    if (kept.isEmpty() || Geo.distance(kept.last(), p) >= spacing) kept.add(p)
+                    if (kept.isEmpty() || Geo.distance(kept.last(), p) >= ROAD_SPACING) kept.add(p)
                 }
-                kept.takeIf { it.size >= 2 }
+                if (kept.size >= 2 && overlaps(kept)) Triple(name, kind, kept) else null
             }
         }
 
-        // The closest roads first, so that the cap drops the far ones.
+        // The closest roads first, so that the cap drops the far ones. A road in two tiles is in both lists.
+        val tiers = mapOf(
+            "minor" to 0, "service" to 0, "secondary" to 1, "tertiary" to 1,
+            "primary" to 2, "trunk" to 2, "motorway" to 2,
+        )
+        val seen = HashSet<String>()
         val found = ArrayList<Pair<Double, RoadLine>>()
-        for ((tier, layer) in listOf(0 to "street-fill", 1 to "main-fill", 2 to "highway-fill")) {
-            for (kept in lines(layer, ROAD_SPACING)) {
-                val near = Geo.distanceToLine(point, kept)
-                if (near <= WatchFeed.RADIUS) found.add(near to RoadLine(tier, kept))
-            }
+        for ((_, kind, kept) in lines("transportation")) {
+            val tier = tiers[kind] ?: continue
+            if (!seen.add("$tier ${kept.first()} ${kept.last()} ${kept.size}")) continue
+            found.add(Geo.distanceToLine(centre, kept) to RoadLine(tier, kept))
         }
         var points = 0
         val roads = ArrayList<RoadLine>()
@@ -410,8 +454,11 @@ class RouteMap(context: Context) {
 
         val areas = ArrayList<Area>()
         var areaPoints = 0
-        for ((kind, layer) in listOf(Area.GREEN to "green", Area.GREEN to "park", Area.WATER to "water")) {
-            for (feature in map.queryRenderedFeatures(whole, layer)) {
+        val ringsSeen = HashSet<String>()
+        for ((kind, layer) in listOf(Area.GREEN to "landcover", Area.GREEN to "park", Area.WATER to "water")) {
+            for (feature in features(layer)) {
+                // Landcover also has farmland, ice and more; only grass and woods are drawn.
+                if (layer == "landcover" && feature.getStringProperty("class") !in setOf("grass", "wood")) continue
                 val polygons = when (val geometry = feature.geometry()) {
                     is Polygon -> listOf(geometry)
                     is MultiPolygon -> geometry.polygons()
@@ -423,13 +470,17 @@ class RouteMap(context: Context) {
                         val p = GeoPoint(c.latitude(), c.longitude())
                         if (ring.isEmpty() || Geo.distance(ring.last(), p) >= AREA_SPACING) ring.add(p)
                     }
-                    if (ring.size < 3 || areaPoints + ring.size > MAX_AREA_POINTS) continue
+                    if (ring.size < 3 || !overlaps(ring) || areaPoints + ring.size > MAX_AREA_POINTS) continue
+                    if (!ringsSeen.add("$kind ${ring.first()} ${ring.size}")) continue
                     areaPoints += ring.size
                     areas.add(Area(kind, ring))
                 }
             }
         }
-        if (roads.isNotEmpty() || areas.isNotEmpty()) WatchFeed.publishRoads(point, roads, areas)
+        // Street names come from the layer of names.
+        val labels = lines("transportation_name").filter { it.first.isNotEmpty() }
+            .map { (name, kind, kept) -> RoadLine(tiers[kind] ?: 0, kept, name) }
+        return Triple(roads, areas, labels)
     }
 
     /** Other ways to the same place, drawn grey under the chosen one. */
@@ -811,9 +862,10 @@ class RouteMap(context: Context) {
         const val SNAP = 100.0
         const val STREET_METRES = 30.0
         const val ROAD_SPACING = 10.0
-        const val MAX_ROAD_POINTS = 900
+        const val BROWSE_MIN_ZOOM = 14.5
+        const val MAX_ROAD_POINTS = 1100
         const val AREA_SPACING = 12.0
-        const val MAX_AREA_POINTS = 400
+        const val MAX_AREA_POINTS = 450
         const val MAX_GLIDE_METRES = 500.0
         const val CACHE_BYTES = 300L * 1024 * 1024
         const val PATH = "path"
