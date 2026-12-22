@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Android / Gradle (app_phone)
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Zepp OS watch app (app_watch_amazfit)
+node_modules/
+dist/
+*.zab
+*.zpk
+npm-debug.log*
+
+# Logs
+*.log

@@ -1,0 +1,13 @@
+{
+  "name": "navi-watch",
+  "version": "1.0.0",
+  "description": "Turn-by-turn navigation on Amazfit, fed by the Navi Watch Android app",
+  "main": "app.js",
+  "license": "ISC",
+  "devDependencies": {
+    "@zeppos/device-types": "^3.0.0"
+  },
+  "dependencies": {
+    "@zeppos/zml": "^0.0.38"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "configVersion": "v3",
+  "app": {
+    "appType": "app",
+    "version": { "code": 1, "name": "1.0.0" },
+    "appId": 29177,
+    "appName": "Navi Watch",
+    "icon": "icon.png",
+    "vender": "zepp",
+    "description": "Turn-by-turn navigation from the phone"
+  },
+  "runtime": {
+    "apiVersion": { "compatible": "4.0", "target": "4.0", "minVersion": "4.0" }
+  },
+  "targets": {
+    "gt": {
+      "module": {
+        "page": { "pages": ["page/navi/index.page"] },
+        "app-side": { "path": "app-side/index" },
+        "setting": { "path": "setting/index" }
+      },
+      "platforms": [
+        { "st": "r", "dw": 480 },
+        { "st": "s", "dw": 390 }
+      ]
+    }
+  },
+  "permissions": ["data:os.device.info"],
+  "i18n": { "en-US": { "name": "Navi Watch" } },
+  "defaultLanguage": "en-US",
+  "debug": false
+}
