@@ -25,6 +25,8 @@ import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.gestures.MoveGestureDetector
+import org.maplibre.android.gestures.RotateGestureDetector
+import org.maplibre.android.gestures.ShoveGestureDetector
 import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
@@ -200,6 +202,18 @@ class RouteMap(context: Context) {
                 override fun onMove(detector: MoveGestureDetector) {}
                 override fun onMoveEnd(detector: MoveGestureDetector) {}
             })
+            // As in Google Maps, turning or tilting the map by hand while guided stops it following the
+            // heading, and the button for the phone's position brings the following back.
+            map.addOnRotateListener(object : MapLibreMap.OnRotateListener {
+                override fun onRotateBegin(detector: RotateGestureDetector) = leaveFollowing()
+                override fun onRotate(detector: RotateGestureDetector) {}
+                override fun onRotateEnd(detector: RotateGestureDetector) {}
+            })
+            map.addOnShoveListener(object : MapLibreMap.OnShoveListener {
+                override fun onShoveBegin(detector: ShoveGestureDetector) = leaveFollowing()
+                override fun onShove(detector: ShoveGestureDetector) {}
+                override fun onShoveEnd(detector: ShoveGestureDetector) {}
+            })
             // Keep the OpenStreetMap attribution above the bottom sheet and tab bar.
             val above = (170 * density).toInt()
             map.uiSettings.setLogoMargins((8 * density).toInt(), 0, 0, above)
@@ -294,10 +308,16 @@ class RouteMap(context: Context) {
         )
     }
 
+    /** The user turned or tilted the map while it was following the heading. */
+    private fun leaveFollowing() {
+        if (!navigating) return
+        // Leave the map as the user sees it instead of turning it back to north.
+        keepView = true
+        onUserPan()
+    }
+
     private fun enterNavigation() {
         val map = map ?: return
-        map.uiSettings.isRotateGesturesEnabled = false
-        map.uiSettings.isTiltGesturesEnabled = false
         val target = displayed ?: position ?: return
         navPose = true
         shownBearing = bearing?.toDouble() ?: map.cameraPosition.bearing
